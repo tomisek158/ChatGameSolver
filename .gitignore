@@ -1,0 +1,10 @@
+# Gradle and build output
+.gradle/
+build/
+
+# Local development files
+.idea/
+.kotlin/
+bin/
+run/
+*.iml
