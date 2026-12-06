@@ -16,7 +16,7 @@ import org.slf4j.LoggerFactory
 class DatabaseHandler(private val mod: ChatGameSolver) {
     private companion object {
         const val ANSWER_DATABASE_URL =
-            "https://gist.githubusercontent.com/tomisek158/2506b29b2b4a711c9d9ba4b305c474ed/raw/chatgames_answers.json"
+            "https://raw.githubusercontent.com/tomisek158/ChatGameSolver/main/awdaw.json"
         const val MAX_FUZZY_DISTANCE = 2
     }
 
@@ -64,7 +64,10 @@ class DatabaseHandler(private val mod: ChatGameSolver) {
                     .GET().build()
                 val response = http.send(request, HttpResponse.BodyHandlers.ofString())
                 if (response.statusCode() in 200..299) {
-                    val root = GsonBuilder().create().fromJson(response.body(), JsonObject::class.java)
+                    val json = response.body().lineSequence()
+                        .filterNot { it.trimStart().startsWith("#") }
+                        .joinToString("\n")
+                    val root = GsonBuilder().create().fromJson(json, JsonObject::class.java)
                     if (root != null) {
                         val loadedAnswers = HashMap<String, String>()
                         val loadedAnagrams = HashMap<String, String>()
