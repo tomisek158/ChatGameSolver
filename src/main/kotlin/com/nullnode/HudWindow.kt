@@ -2,11 +2,14 @@ package com.nullnode
 
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 import net.minecraft.util.FormattedCharSequence
-import net.minecraft.util.Mth
+import org.lwjgl.glfw.GLFW
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 class HudWindow(private val mod: ChatGameSolver) {
@@ -17,12 +20,10 @@ class HudWindow(private val mod: ChatGameSolver) {
         const val MAX_PANEL_HEIGHT = 350
     }
 
-    private enum class ResizeEdge {
-        BOTTOM_LEFT,
-        BOTTOM_RIGHT,
-        BOTTOM,
-        LEFT,
-        RIGHT
+    private enum class ResizeEdge(val horizontal: Int, val vertical: Int) {
+        TOP_LEFT(-1, -1), TOP(0, -1), TOP_RIGHT(1, -1),
+        LEFT(-1, 0), RIGHT(1, 0),
+        BOTTOM_LEFT(-1, 1), BOTTOM(0, 1), BOTTOM_RIGHT(1, 1)
     }
 
     var left = 10
@@ -38,16 +39,21 @@ class HudWindow(private val mod: ChatGameSolver) {
 
     private var dragging = false
     private var resizing = false
-    private var mouseWasDown = false
+    private var mouseWasDown = true
     private var resizeEdge: ResizeEdge? = null
-    private var dragOffsetX = 0
-    private var dragOffsetY = 0
-    private var resizeStartMouseX = 0
-    private var resizeStartMouseY = 0
+    private var dragOffsetX = 0.0
+    private var dragOffsetY = 0.0
+    private var resizeStartMouseX = 0.0
+    private var resizeStartMouseY = 0.0
     private var startWidth = 0
     private var startHeight = 0
     private var startLeft = 0
     private var startTop = 0
+
+    private var interactionScreen: Screen? = null
+    private var viewportWidth = 0
+    private var viewportHeight = 0
+    private var viewportScale = 0
 
     var toastMessage = ""
     private var cachedTextWidth = -1
@@ -66,7 +72,10 @@ class HudWindow(private val mod: ChatGameSolver) {
 
     fun tick(minecraft: Minecraft) {
         pulse = 0.5f + 0.3f * sin(System.currentTimeMillis() * 0.003).toFloat()
-        if (visible && !minecraft.mouseHandler.isMouseGrabbed) handleInput(minecraft)
+        updateViewport(minecraft)
+        if (validateInteraction(minecraft) && !isMouseDown(minecraft) && (dragging || resizing)) {
+            handleInput(minecraft)
+        }
         if (toastTicksRemaining > 0 && --toastTicksRemaining <= 0) {
             toastOpacity = 0f
             toastMessage = ""
@@ -75,7 +84,9 @@ class HudWindow(private val mod: ChatGameSolver) {
 
     fun draw(ctx: GuiGraphicsExtractor) {
         val minecraft = Minecraft.getInstance()
-        val dt = 15f * (System.currentTimeMillis() - lastFrame) / 1000f
+        updateViewport(minecraft)
+        if (validateInteraction(minecraft)) handleInput(minecraft)
+        val dt = (15f * (System.currentTimeMillis() - lastFrame) / 1000f).coerceIn(0f, 1f)
         lastFrame = System.currentTimeMillis()
 
         val targetAlpha = if (visible) 1f else 0f
@@ -94,23 +105,30 @@ class HudWindow(private val mod: ChatGameSolver) {
         }
 
         if (alpha < 0.005f) return
-        left = Mth.clamp(left, 2, max(2, minecraft.window.guiScaledWidth - panelWidth - 2))
-        top = Mth.clamp(top, 2, max(2, minecraft.window.guiScaledHeight - panelHeight - 2))
+        if (mod.answerDatabase.isLoaded && mod.solverState.answer.isNotEmpty()) rebuildWrap(minecraft)
+        clampToViewport(viewportWidth, viewportHeight)
         val alphaValue = (255 * alpha).toInt()
 
         fillRoundedRect(ctx, left, top, panelWidth, panelHeight, applyAlpha(0x141417, alphaValue))
         drawRoundedBorder(ctx, left, top, panelWidth, panelHeight, applyAlpha(0x2A2A2E, alphaValue))
-        ctx.fill(left + 5, top + 1, left + panelWidth - 5, top + 2, applyAlpha(0xA855F7, (alphaValue * 0.7f).toInt()))
-        drawHeader(ctx, minecraft, alphaValue)
-        ctx.enableScissor(left + 2, top + 29, left + panelWidth - 2, top + panelHeight - 2)
-        drawBody(ctx, minecraft, alphaValue)
-        ctx.disableScissor()
-
-        if (dragging) {
-            fillRoundedRect(ctx, left + 1, top + 2, panelWidth - 2, 26, applyAlpha(0xFFFFFF, (alphaValue * 0.05f).toInt()))
+        ctx.enableScissor(left, top, left + panelWidth, top + panelHeight)
+        if (panelWidth >= 40 && panelHeight >= 28) {
+            ctx.fill(left + 5, top + 1, left + panelWidth - 5, top + 2, applyAlpha(0xA855F7, (alphaValue * 0.7f).toInt()))
+            drawHeader(ctx, minecraft, alphaValue)
+            if (dragging) {
+                fillRoundedRect(ctx, left + 1, top + 2, panelWidth - 2, 26, applyAlpha(0xFFFFFF, (alphaValue * 0.05f).toInt()))
+            }
         }
-        val handleAlpha = if (dragging || resizing) (alphaValue * 0.9f).toInt() else (alphaValue * 0.45f).toInt()
-        drawHandles(ctx, applyAlpha(0xA855F7, handleAlpha))
+        if (panelWidth > 32 && panelHeight > 31) {
+            ctx.enableScissor(left + 2, top + 29, left + panelWidth - 2, top + panelHeight - 2)
+            drawBody(ctx, minecraft, alphaValue)
+            ctx.disableScissor()
+        }
+        if (panelWidth >= 16 && panelHeight >= 16) {
+            val handleAlpha = if (dragging || resizing) (alphaValue * 0.9f).toInt() else (alphaValue * 0.45f).toInt()
+            drawHandles(ctx, applyAlpha(0xA855F7, handleAlpha))
+        }
+        ctx.disableScissor()
     }
 
     private fun drawHeader(ctx: GuiGraphicsExtractor, minecraft: Minecraft, alphaValue: Int) {
@@ -154,7 +172,6 @@ class HudWindow(private val mod: ChatGameSolver) {
             return
         }
 
-        rebuildWrap(minecraft)
         val contentAlpha = (alphaValue * contentFade).toInt()
         if (contentAlpha < 1) return
 
@@ -221,56 +238,103 @@ class HudWindow(private val mod: ChatGameSolver) {
     private fun rebuildWrap(minecraft: Minecraft) {
         val usable = max(10, panelWidth - 32)
         if (cachedTextWidth == usable && mod.solverState.displayQuestion == cachedQuestion && mod.solverState.answer == cachedAnswer) return
+        val contentChanged = mod.solverState.displayQuestion != cachedQuestion || mod.solverState.answer != cachedAnswer
         cachedTextWidth = usable
         cachedQuestion = mod.solverState.displayQuestion
         cachedAnswer = mod.solverState.answer
         wrappedQuestion = if (cachedQuestion.isEmpty()) emptyList() else minecraft.font.split(Component.literal(cachedQuestion), usable)
         wrappedAnswer = if (cachedAnswer.isEmpty()) emptyList() else minecraft.font.split(Component.literal(cachedAnswer), usable)
-        val minimumHeight = 28 + 20 + (wrappedQuestion.size + wrappedAnswer.size + 2) * 12 + 40
-        panelHeight = Mth.clamp(max(config.hudHeight, minimumHeight), MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
-    }
-
-    private fun handleInput(minecraft: Minecraft) {
-        val mx = minecraft.mouseHandler.getScaledXPos(minecraft.window)
-        val my = minecraft.mouseHandler.getScaledYPos(minecraft.window)
-        val isDown = minecraft.mouseHandler.isLeftPressed()
-
-        if (isDown && !mouseWasDown) onPress(mx, my)
-        if (dragging && isDown) {
-            left = mx.toInt() - dragOffsetX
-            top = my.toInt() - dragOffsetY
+        if (contentChanged && !dragging && !resizing) {
+            val minimumHeight = 28 + 20 + (wrappedQuestion.size + wrappedAnswer.size + 2) * 12 + 40
+            panelHeight = max(config.hudHeight, minimumHeight).coerceIn(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
         }
-        if (resizing && isDown) applyResize(mx.toInt(), my.toInt())
-        if (!isDown && mouseWasDown && (dragging || resizing)) {
-            dragging = false
-            resizing = false
-            config.hudX = left
-            config.hudY = top
-            config.hudWidth = panelWidth
-            config.hudHeight = panelHeight
-            mod.saveConfig()
-        }
-        mouseWasDown = isDown
     }
 
     private val config get() = mod.config
 
-    private fun onPress(mx: Double, my: Double) {
-        if (alpha < 0.1f || mx < left || mx > left + panelWidth || my < top || my > top + panelHeight) return
-
-        if (my <= top + 28 && mx >= left + panelWidth - 29) {
-            visible = false
-            mod.config.showHud = false
-            mod.saveConfig()
-            return
+    private fun updateViewport(minecraft: Minecraft) {
+        val window = minecraft.window
+        val width = max(1, window.guiScaledWidth)
+        val height = max(1, window.guiScaledHeight)
+        if (width != viewportWidth || height != viewportHeight || window.guiScale != viewportScale) {
+            clampToViewport(width, height)
+            finishInteraction()
+            mouseWasDown = true
+            viewportWidth = width
+            viewportHeight = height
+            viewportScale = window.guiScale
         }
+    }
+
+    private fun validateInteraction(minecraft: Minecraft): Boolean {
+        val unavailable = !visible || minecraft.player == null || !minecraft.isWindowActive ||
+            minecraft.window.isMinimized || minecraft.mouseHandler.isMouseGrabbed ||
+            minecraft.gui.overlay() != null
+        if (unavailable || ((dragging || resizing) && minecraft.gui.screen() !== interactionScreen)) {
+            finishInteraction()
+            mouseWasDown = true
+            return false
+        }
+        return true
+    }
+
+    private fun finishInteraction() {
+        if (!dragging && !resizing) return
+        dragging = false
+        resizing = false
+        resizeEdge = null
+        interactionScreen = null
+        config.hudX = left
+        config.hudY = top
+        config.hudWidth = panelWidth
+        config.hudHeight = panelHeight
+        mod.saveConfig()
+    }
+
+    private fun clampToViewport(width: Int, height: Int) {
+        val safeWidth = max(1, width)
+        val safeHeight = max(1, height)
+        val marginX = min(2, (safeWidth - 1) / 2)
+        val marginY = min(2, (safeHeight - 1) / 2)
+        val maxWidth = min(MAX_PANEL_WIDTH, safeWidth - 2 * marginX)
+        val maxHeight = min(MAX_PANEL_HEIGHT, safeHeight - 2 * marginY)
+        panelWidth = panelWidth.coerceIn(min(MIN_PANEL_WIDTH, maxWidth), maxWidth)
+        panelHeight = panelHeight.coerceIn(min(MIN_PANEL_HEIGHT, maxHeight), maxHeight)
+        left = left.coerceIn(marginX, safeWidth - marginX - panelWidth)
+        top = top.coerceIn(marginY, safeHeight - marginY - panelHeight)
+    }
+
+    private fun isMouseDown(minecraft: Minecraft): Boolean =
+        GLFW.glfwGetMouseButton(minecraft.window.handle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS
+
+    private fun handleInput(minecraft: Minecraft) {
+        val mx = minecraft.mouseHandler.getScaledXPos(minecraft.window)
+        val my = minecraft.mouseHandler.getScaledYPos(minecraft.window)
+        val isDown = isMouseDown(minecraft)
+
+        if (isDown && !mouseWasDown) {
+            onPress(mx, my)
+            if (dragging || resizing) interactionScreen = minecraft.gui.screen()
+        }
+        if (dragging) {
+            left = (mx - dragOffsetX).roundToInt()
+            top = (my - dragOffsetY).roundToInt()
+            clampToViewport(viewportWidth, viewportHeight)
+        }
+        if (resizing) applyResize(mx, my, viewportWidth, viewportHeight)
+        if (!isDown) finishInteraction()
+        mouseWasDown = isDown
+    }
+
+    private fun onPress(mx: Double, my: Double) {
+        if (alpha < 0.1f || mx < left || mx >= left + panelWidth || my < top || my >= top + panelHeight) return
 
         val edge = detectEdge(mx, my)
         if (edge != null) {
             resizing = true
             resizeEdge = edge
-            resizeStartMouseX = mx.toInt()
-            resizeStartMouseY = my.toInt()
+            resizeStartMouseX = mx
+            resizeStartMouseY = my
             startWidth = panelWidth
             startHeight = panelHeight
             startLeft = left
@@ -278,46 +342,65 @@ class HudWindow(private val mod: ChatGameSolver) {
             return
         }
 
-        if (my <= top + 28) {
+        if (panelWidth >= 40 && panelHeight >= 28 && my < top + 28 && mx >= left + panelWidth - 29) {
+            visible = false
+            mod.config.showHud = false
+            mod.saveConfig()
+            return
+        }
+
+        if (my < top + 28) {
             dragging = true
-            dragOffsetX = mx.toInt() - left
-            dragOffsetY = my.toInt() - top
+            dragOffsetX = mx - left
+            dragOffsetY = my - top
         }
     }
 
-    private fun detectEdge(mx: Double, my: Double): ResizeEdge? = when {
-        my >= top + panelHeight - 14 && mx <= left + 14 -> ResizeEdge.BOTTOM_LEFT
-        my >= top + panelHeight - 14 && mx >= left + panelWidth - 14 -> ResizeEdge.BOTTOM_RIGHT
-        my >= top + panelHeight - 10 -> ResizeEdge.BOTTOM
-        mx <= left + 10 && my > top + 28 -> ResizeEdge.LEFT
-        mx >= left + panelWidth - 10 && my > top + 28 -> ResizeEdge.RIGHT
-        else -> null
+    private fun detectEdge(mx: Double, my: Double): ResizeEdge? {
+        if (mx < left || mx >= left + panelWidth || my < top || my >= top + panelHeight) return null
+        val zoneX = min(6.0, panelWidth / 3.0)
+        val zoneY = min(6.0, panelHeight / 3.0)
+        val horizontal = when {
+            mx < left + zoneX -> -1
+            mx >= left + panelWidth - zoneX -> 1
+            else -> 0
+        }
+        val vertical = when {
+            my < top + zoneY -> -1
+            my >= top + panelHeight - zoneY -> 1
+            else -> 0
+        }
+        return ResizeEdge.entries.firstOrNull { it.horizontal == horizontal && it.vertical == vertical }
     }
 
-    private fun applyResize(mx: Int, my: Int) {
-        val dx = mx - resizeStartMouseX
-        val dy = my - resizeStartMouseY
-        when (resizeEdge) {
-            ResizeEdge.BOTTOM_LEFT -> {
-                panelWidth = Mth.clamp(startWidth - dx, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
-                panelHeight = Mth.clamp(startHeight + dy, MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
-                left = startLeft + startWidth - panelWidth
-            }
-            ResizeEdge.BOTTOM_RIGHT -> {
-                panelWidth = Mth.clamp(startWidth + dx, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
-                panelHeight = Mth.clamp(startHeight + dy, MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
-            }
-            ResizeEdge.BOTTOM -> panelHeight = Mth.clamp(startHeight + dy, MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
-            ResizeEdge.LEFT -> {
-                panelWidth = Mth.clamp(startWidth - dx, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
-                left = startLeft + startWidth - panelWidth
-            }
-            ResizeEdge.RIGHT -> panelWidth = Mth.clamp(startWidth + dx, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
-            null -> Unit
+    private fun applyResize(mx: Double, my: Double, width: Int, height: Int) {
+        val edge = resizeEdge ?: return
+        val dx = (mx - resizeStartMouseX).roundToInt()
+        val dy = (my - resizeStartMouseY).roundToInt()
+        val marginX = min(2, (max(1, width) - 1) / 2)
+        val marginY = min(2, (max(1, height) - 1) / 2)
+        val right = startLeft + startWidth
+        val bottom = startTop + startHeight
+        if (edge.horizontal != 0) {
+            val available = if (edge.horizontal < 0) right - marginX else width - marginX - startLeft
+            val maximum = min(MAX_PANEL_WIDTH, available).coerceAtLeast(1)
+            panelWidth = (startWidth + edge.horizontal * dx).coerceIn(min(MIN_PANEL_WIDTH, maximum), maximum)
+            left = if (edge.horizontal < 0) right - panelWidth else startLeft
+        }
+        if (edge.vertical != 0) {
+            val available = if (edge.vertical < 0) bottom - marginY else height - marginY - startTop
+            val maximum = min(MAX_PANEL_HEIGHT, available).coerceAtLeast(1)
+            panelHeight = (startHeight + edge.vertical * dy).coerceIn(min(MIN_PANEL_HEIGHT, maximum), maximum)
+            top = if (edge.vertical < 0) bottom - panelHeight else startTop
         }
     }
 
     private fun drawHandles(ctx: GuiGraphicsExtractor, col: Int) {
+        ctx.fill(left, top, left + 8, top + 2, col)
+        ctx.fill(left, top, left + 2, top + 9, col)
+        ctx.fill(left + panelWidth - 8, top, left + panelWidth, top + 2, col)
+        ctx.fill(left + panelWidth - 2, top, left + panelWidth, top + 9, col)
+        ctx.fill(left + panelWidth / 2 - 4, top, left + panelWidth / 2 + 4, top + 2, col)
         ctx.fill(left, top + panelHeight - 2, left + 8, top + panelHeight, col)
         ctx.fill(left, top + panelHeight - 9, left + 2, top + panelHeight, col)
         ctx.fill(left + panelWidth - 8, top + panelHeight - 2, left + panelWidth, top + panelHeight, col)
